@@ -543,6 +543,51 @@ corrupt data::
 .. versionadded:: 2.2.0
 
 
+Collect and merge m2m changes
+******************************
+
+By default, each many-to-many operation (add, remove, clear) creates a separate log entry. This can lead to
+a large number of log entries when multiple m2m fields are modified in a single request or transaction.
+
+To merge multiple m2m changes into a single log entry per object per field, use the ``collect_m2m_changes``
+context manager::
+
+    from auditlog.context import collect_m2m_changes
+
+    with collect_m2m_changes():
+        obj.tags.add(tag1, tag2)
+        obj.tags.remove(tag3)
+        obj.categories.add(cat1)
+
+This will result in a single log entry for ``obj`` with:
+- ``tags``: added [tag1, tag2], removed [tag3]
+- ``categories``: added [cat1]
+
+The merged format is backward compatible with the existing log entry format. The changes will be stored as::
+
+    {
+        "tags": {
+            "type": "m2m",
+            "added": ["tag1", "tag2"],
+            "removed": ["tag3"]
+        },
+        "categories": {
+            "type": "m2m",
+            "added": ["cat1"],
+            "removed": []
+        }
+    }
+
+The ``changes_str`` property and admin display will correctly show both added and removed objects in a single line.
+
+.. note::
+
+    If an object is added and then removed within the same ``collect_m2m_changes`` context, it will not appear
+    in either the ``added`` or ``removed`` lists (since the net effect is no change).
+
+.. versionadded:: 3.0.0
+
+
 Object history
 --------------
 
