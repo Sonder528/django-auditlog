@@ -174,15 +174,21 @@ def collect_m2m_changes():
                 added = changes.get("added", [])
                 removed = changes.get("removed", [])
 
-                if not added and not removed:
+                added_set = set(added)
+                removed_set = set(removed)
+
+                final_added = list(added_set - removed_set)
+                final_removed = list(removed_set)
+
+                if not final_added and not final_removed:
                     continue
 
                 LogEntry.objects.log_merged_m2m_changes(
                     object_id=object_id,
                     content_type=content_type,
                     field_name=field_name,
-                    added=added,
-                    removed=removed,
+                    added=final_added,
+                    removed=final_removed,
                     object_repr=object_repr,
                     additional_data=additional_data,
                 )
