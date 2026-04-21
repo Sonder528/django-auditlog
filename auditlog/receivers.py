@@ -1,3 +1,5 @@
+from collections import defaultdict
+from contextvars import ContextVar
 from functools import wraps
 
 from django.conf import settings
@@ -8,6 +10,10 @@ from auditlog.context import auditlog_disabled, auditlog_m2m_changes, auditlog_m
 from auditlog.diff import model_instance_diff
 from auditlog.models import _get_manager_from_settings
 from auditlog.signals import post_log, pre_log
+
+pre_clear_objects = ContextVar[
+    "defaultdict[tuple[int, str, str], list[str]]"
+]("pre_clear_objects", default=defaultdict(list))
 
 
 def check_disable(signal_handler):
@@ -170,37 +176,47 @@ def make_log_m2m_changes(field_name):
     @check_disable
     def log_m2m_changes(signal, action, **kwargs):
         """Handle m2m_changed and call LogEntry.objects.log_m2m_changes as needed."""
-        if action not in ["post_add", "post_clear", "post_remove"]:
+        if action not in ["pre_clear", "post_add", "post_clear", "post_remove"]:
             return
         LogEntry = get_logentry_model()
+
+        instance = kwargs["instance"]
+        pk = instance.pk
+        content_type = f"{instance._meta.app_label}.{instance._meta.model_name}"
+        key = (pk, content_type, field_name)
+
+        if action == "pre_clear":
+            current_objects = list(getattr(instance, field_name).all())
+            object_strs = [smart_str(obj) for obj in current_objects]
+            pre_clear_store = pre_clear_objects.get()
+            pre_clear_store[key] = object_strs
+            return
 
         model_manager = _get_manager_from_settings(kwargs["model"])
 
         if action == "post_clear":
-            changed_queryset = model_manager.all()
+            pre_clear_store = pre_clear_objects.get()
+            object_strs = pre_clear_store.pop(key, [])
+            changed_queryset = model_manager.filter(pk__in=[obj.pk for obj in getattr(instance, field_name).all()])
         else:
             changed_queryset = model_manager.filter(pk__in=kwargs["pk_set"])
-
-        instance = kwargs["instance"]
-        objects = [smart_str(obj) for obj in changed_queryset]
+            object_strs = [smart_str(obj) for obj in changed_queryset]
 
         try:
             m2m_enabled = auditlog_m2m_enabled.get()
         except LookupError:
             m2m_enabled = False
 
-        if m2m_enabled and objects:
+        if m2m_enabled and object_strs:
             try:
                 m2m_changes = auditlog_m2m_changes.get()
             except LookupError:
                 m2m_changes = None
 
             if m2m_changes is not None:
-                pk = instance.pk
-                content_type = f"{instance._meta.app_label}.{instance._meta.model_name}"
-                key = (pk, content_type)
+                changes_key = (pk, content_type)
 
-                if key not in m2m_changes:
+                if changes_key not in m2m_changes:
                     try:
                         object_repr = smart_str(instance)
                     except Exception:
@@ -211,22 +227,22 @@ def make_log_m2m_changes(field_name):
                     if callable(get_additional_data):
                         additional_data = get_additional_data()
 
-                    m2m_changes[key] = {
+                    m2m_changes[changes_key] = {
                         "object_repr": object_repr,
                         "additional_data": additional_data,
                         "fields": {},
                     }
 
-                if field_name not in m2m_changes[key]["fields"]:
-                    m2m_changes[key]["fields"][field_name] = {
+                if field_name not in m2m_changes[changes_key]["fields"]:
+                    m2m_changes[changes_key]["fields"][field_name] = {
                         "added": [],
                         "removed": [],
                     }
 
                 if action in ["post_add"]:
-                    m2m_changes[key]["fields"][field_name]["added"].extend(objects)
+                    m2m_changes[changes_key]["fields"][field_name]["added"].extend(object_strs)
                 elif action in ["post_remove", "post_clear"]:
-                    m2m_changes[key]["fields"][field_name]["removed"].extend(objects)
+                    m2m_changes[changes_key]["fields"][field_name]["removed"].extend(object_strs)
                 return
 
         if action in ["post_add"]:
@@ -237,6 +253,15 @@ def make_log_m2m_changes(field_name):
                 field_name,
             )
         elif action in ["post_remove", "post_clear"]:
+            if action == "post_clear" and not changed_queryset:
+                model_for_query = _get_manager_from_settings(kwargs["model"])
+                pks = []
+                for obj_str in object_strs:
+                    for obj in model_for_query.all():
+                        if smart_str(obj) == obj_str:
+                            pks.append(obj.pk)
+                            break
+                changed_queryset = model_for_query.filter(pk__in=pks)
             LogEntry.objects.log_m2m_changes(
                 changed_queryset,
                 kwargs["instance"],
