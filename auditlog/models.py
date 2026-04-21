@@ -132,6 +132,70 @@ class LogEntryManager(models.Manager):
 
         return None
 
+    def log_merged_m2m_changes(
+        self,
+        object_id,
+        content_type,
+        field_name,
+        added,
+        removed,
+        object_repr=None,
+        additional_data=None,
+        **kwargs,
+    ):
+        """Create a single "changed" log entry for merged m2m changes.
+
+        This method is used when m2m changes are collected and merged together,
+        for example when using the collect_m2m_changes context manager.
+
+        :param object_id: The primary key of the instance being logged.
+        :type object_id: int or str
+        :param content_type: The ContentType of the instance being logged.
+        :type content_type: ContentType
+        :param field_name: The name of the changed m2m field.
+        :type field_name: str
+        :param added: List of added object representations.
+        :type added: list
+        :param removed: List of removed object representations.
+        :type removed: list
+        :param object_repr: The string representation of the instance.
+        :type object_repr: str or None
+        :param additional_data: Additional data to store with the log entry.
+        :type additional_data: dict or None
+        :param kwargs: Field overrides for the :py:class:`LogEntry` object.
+        :return: The new log entry or `None` if there were no changes.
+        :rtype: LogEntry
+        """
+        from auditlog.cid import get_cid
+
+        if not added and not removed:
+            return None
+
+        kwargs.setdefault("content_type", content_type)
+        kwargs.setdefault("object_pk", str(object_id))
+        kwargs.setdefault("action", LogEntry.Action.UPDATE)
+
+        if isinstance(object_id, int):
+            kwargs.setdefault("object_id", object_id)
+
+        if object_repr:
+            kwargs.setdefault("object_repr", object_repr)
+
+        if additional_data:
+            kwargs.setdefault("additional_data", additional_data)
+
+        changes = {
+            field_name: {
+                "type": "m2m",
+                "added": added,
+                "removed": removed,
+            }
+        }
+        kwargs["changes"] = changes
+
+        kwargs.setdefault("cid", get_cid())
+        return self.create(**kwargs)
+
     def get_for_object(self, instance):
         """
         Get log entries for the specified model instance.
@@ -446,10 +510,24 @@ class AbstractLogEntry(models.Model):
                 substrings.append(substring)
             elif isinstance(value, dict) and value.get("type") == "m2m":
                 # handle m2m change
-                substring = (
-                    f"{field}{colon}{value['operation']} {sorted(value['objects'])}"
-                )
-                substrings.append(substring)
+                if "added" in value or "removed" in value:
+                    # merged format: { "type": "m2m", "added": [...], "removed": [...] }
+                    parts = []
+                    added = value.get("added", [])
+                    removed = value.get("removed", [])
+                    if added:
+                        parts.append(f"added {sorted(added)}")
+                    if removed:
+                        parts.append(f"removed {sorted(removed)}")
+                    if parts:
+                        substring = f"{field}{colon}{', '.join(parts)}"
+                        substrings.append(substring)
+                else:
+                    # legacy format: { "type": "m2m", "operation": "add", "objects": [...] }
+                    substring = (
+                        f"{field}{colon}{value['operation']} {sorted(value['objects'])}"
+                    )
+                    substrings.append(substring)
 
         return separator.join(substrings)
 

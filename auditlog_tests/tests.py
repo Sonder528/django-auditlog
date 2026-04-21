@@ -68,7 +68,7 @@ from test_app.models import (
 from auditlog import get_logentry_model
 from auditlog.admin import LogEntryAdmin
 from auditlog.cid import get_cid
-from auditlog.context import disable_auditlog, set_actor, set_extra_data
+from auditlog.context import collect_m2m_changes, disable_auditlog, set_actor, set_extra_data
 from auditlog.diff import mask_str, model_instance_diff
 from auditlog.middleware import AuditlogMiddleware
 from auditlog.models import DEFAULT_OBJECT_REPR
@@ -3303,3 +3303,149 @@ class GetLogEntryModelTest(TestCase):
             # Restore the original setting
             if original_value is not None:
                 settings.AUDITLOG_LOGENTRY_MODEL = original_value
+
+
+class M2MChangesMergeTest(TestCase):
+    """
+    Test the merging of many-to-many changes using collect_m2m_changes context manager.
+    """
+
+    def setUp(self):
+        self.obj = ManyRelatedModel.objects.create()
+        self.related1 = ManyRelatedOtherModel.objects.create()
+        self.related2 = ManyRelatedOtherModel.objects.create()
+        self.base_log_entry_count = LogEntry.objects.count()
+
+    def test_m2m_changes_not_merged_without_context(self):
+        """Without collect_m2m_changes context, each m2m operation creates separate log entries."""
+        self.obj.related.add(self.related1, self.related2)
+        self.obj.related.remove(self.related1)
+
+        new_entries = LogEntry.objects.count() - self.base_log_entry_count
+        self.assertEqual(new_entries, 2)
+
+    def test_m2m_changes_merged_with_context(self):
+        """With collect_m2m_changes context, multiple m2m operations are merged into single log entry."""
+        with collect_m2m_changes():
+            self.obj.related.add(self.related1, self.related2)
+            self.obj.related.remove(self.related1)
+
+        new_entries = LogEntry.objects.count() - self.base_log_entry_count
+        self.assertEqual(new_entries, 1)
+
+        log_entry = LogEntry.objects.latest("timestamp")
+        self.assertEqual(log_entry.action, LogEntry.Action.UPDATE)
+
+        changes = log_entry.changes_dict
+        self.assertIn("related", changes)
+        self.assertEqual(changes["related"]["type"], "m2m")
+        self.assertIn("added", changes["related"])
+        self.assertIn("removed", changes["related"])
+        self.assertEqual(sorted(changes["related"]["added"]), sorted([smart_str(self.related2)]))
+        self.assertEqual(sorted(changes["related"]["removed"]), sorted([smart_str(self.related1)]))
+
+    def test_m2m_changes_str_merged_format(self):
+        """Test that changes_str correctly displays merged m2m changes."""
+        with collect_m2m_changes():
+            self.obj.related.add(self.related1, self.related2)
+            self.obj.related.remove(self.related1)
+
+        log_entry = LogEntry.objects.latest("timestamp")
+        changes_str = log_entry.changes_str
+
+        self.assertIn("added", changes_str)
+        self.assertIn("removed", changes_str)
+        self.assertIn(smart_str(self.related2), changes_str)
+        self.assertIn(smart_str(self.related1), changes_str)
+
+    def test_m2m_changes_only_add(self):
+        """Test merging when only add operations are performed."""
+        with collect_m2m_changes():
+            self.obj.related.add(self.related1)
+            self.obj.related.add(self.related2)
+
+        new_entries = LogEntry.objects.count() - self.base_log_entry_count
+        self.assertEqual(new_entries, 1)
+
+        log_entry = LogEntry.objects.latest("timestamp")
+        changes = log_entry.changes_dict
+        self.assertEqual(sorted(changes["related"]["added"]), sorted([smart_str(self.related1), smart_str(self.related2)]))
+        self.assertEqual(changes["related"]["removed"], [])
+
+    def test_m2m_changes_only_remove(self):
+        """Test merging when only remove operations are performed."""
+        self.obj.related.add(self.related1, self.related2)
+        self.base_log_entry_count = LogEntry.objects.count()
+
+        with collect_m2m_changes():
+            self.obj.related.remove(self.related1)
+            self.obj.related.remove(self.related2)
+
+        new_entries = LogEntry.objects.count() - self.base_log_entry_count
+        self.assertEqual(new_entries, 1)
+
+        log_entry = LogEntry.objects.latest("timestamp")
+        changes = log_entry.changes_dict
+        self.assertEqual(changes["related"]["added"], [])
+        self.assertEqual(sorted(changes["related"]["removed"]), sorted([smart_str(self.related1), smart_str(self.related2)]))
+
+    def test_m2m_changes_clear(self):
+        """Test that clear operation is correctly captured."""
+        self.obj.related.add(self.related1, self.related2)
+        self.base_log_entry_count = LogEntry.objects.count()
+
+        with collect_m2m_changes():
+            self.obj.related.clear()
+
+        new_entries = LogEntry.objects.count() - self.base_log_entry_count
+        self.assertEqual(new_entries, 1)
+
+        log_entry = LogEntry.objects.latest("timestamp")
+        changes = log_entry.changes_dict
+        self.assertEqual(changes["related"]["added"], [])
+        self.assertEqual(sorted(changes["related"]["removed"]), sorted([smart_str(self.related1), smart_str(self.related2)]))
+
+    def test_m2m_changes_multiple_objects(self):
+        """Test that changes to different objects are tracked separately."""
+        obj2 = ManyRelatedModel.objects.create()
+        self.base_log_entry_count = LogEntry.objects.count()
+
+        with collect_m2m_changes():
+            self.obj.related.add(self.related1)
+            obj2.related.add(self.related2)
+
+        new_entries = LogEntry.objects.count() - self.base_log_entry_count
+        self.assertEqual(new_entries, 2)
+
+        log_entries = LogEntry.objects.order_by("-timestamp")[:2]
+
+        for log_entry in log_entries:
+            changes = log_entry.changes_dict
+            if smart_str(self.related1) in changes["related"]["added"]:
+                self.assertEqual(changes["related"]["added"], [smart_str(self.related1)])
+            elif smart_str(self.related2) in changes["related"]["added"]:
+                self.assertEqual(changes["related"]["added"], [smart_str(self.related2)])
+
+    def test_m2m_changes_no_changes(self):
+        """Test that no log entry is created when there are no actual changes."""
+        with collect_m2m_changes():
+            pass
+
+        new_entries = LogEntry.objects.count() - self.base_log_entry_count
+        self.assertEqual(new_entries, 0)
+
+    def test_legacy_m2m_format_still_works(self):
+        """Test that legacy m2m format (operation/objects) still works with changes_str."""
+        self.obj.related.add(self.related1)
+
+        new_entries = LogEntry.objects.count() - self.base_log_entry_count
+        self.assertEqual(new_entries, 1)
+
+        log_entry = LogEntry.objects.latest("timestamp")
+        changes = log_entry.changes_dict
+        self.assertIn("operation", changes["related"])
+        self.assertIn("objects", changes["related"])
+
+        changes_str = log_entry.changes_str
+        self.assertIn("add", changes_str)
+        self.assertIn(smart_str(self.related1), changes_str)

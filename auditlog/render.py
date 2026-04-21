@@ -73,16 +73,51 @@ def _render_field_changes(log_entry, atom_changes):
 
 def _render_m2m_changes(log_entry, m2m_changes):
     rows = []
-    rows.append(_format_header("#", _("Relationship"), _("Action"), _("Objects")))
 
-    for i, (field, change) in enumerate(sorted(m2m_changes.items()), 1):
-        field_name = get_field_verbose_name(log_entry, field)
-        objects_html = format_html_join(
-            mark_safe("<br>"),
-            "{}",
-            [(obj,) for obj in change["objects"]],
-        )
-        rows.append(_format_row(i, field_name, change["operation"], objects_html))
+    has_merged_format = any(
+        "added" in change or "removed" in change
+        for change in m2m_changes.values()
+    )
+
+    if has_merged_format:
+        rows.append(_format_header("#", _("Relationship"), _("Added"), _("Removed")))
+
+        for i, (field, change) in enumerate(sorted(m2m_changes.items()), 1):
+            field_name = get_field_verbose_name(log_entry, field)
+
+            added = change.get("added", [])
+            removed = change.get("removed", [])
+
+            if added:
+                added_html = format_html_join(
+                    mark_safe("<br>"),
+                    "{}",
+                    [(obj,) for obj in sorted(added)],
+                )
+            else:
+                added_html = "-"
+
+            if removed:
+                removed_html = format_html_join(
+                    mark_safe("<br>"),
+                    "{}",
+                    [(obj,) for obj in sorted(removed)],
+                )
+            else:
+                removed_html = "-"
+
+            rows.append(_format_row(i, field_name, added_html, removed_html))
+    else:
+        rows.append(_format_header("#", _("Relationship"), _("Action"), _("Objects")))
+
+        for i, (field, change) in enumerate(sorted(m2m_changes.items()), 1):
+            field_name = get_field_verbose_name(log_entry, field)
+            objects_html = format_html_join(
+                mark_safe("<br>"),
+                "{}",
+                [(obj,) for obj in sorted(change.get("objects", []))],
+            )
+            rows.append(_format_row(i, field_name, change.get("operation", "-"), objects_html))
 
     return f"<table>{''.join(rows)}</table>"
 

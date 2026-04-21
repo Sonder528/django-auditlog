@@ -1,9 +1,10 @@
 from functools import wraps
 
 from django.conf import settings
+from django.utils.encoding import smart_str
 
 from auditlog import get_logentry_model
-from auditlog.context import auditlog_disabled
+from auditlog.context import auditlog_disabled, auditlog_m2m_changes, auditlog_m2m_enabled
 from auditlog.diff import model_instance_diff
 from auditlog.models import _get_manager_from_settings
 from auditlog.signals import post_log, pre_log
@@ -179,6 +180,54 @@ def make_log_m2m_changes(field_name):
             changed_queryset = model_manager.all()
         else:
             changed_queryset = model_manager.filter(pk__in=kwargs["pk_set"])
+
+        instance = kwargs["instance"]
+        objects = [smart_str(obj) for obj in changed_queryset]
+
+        try:
+            m2m_enabled = auditlog_m2m_enabled.get()
+        except LookupError:
+            m2m_enabled = False
+
+        if m2m_enabled and objects:
+            try:
+                m2m_changes = auditlog_m2m_changes.get()
+            except LookupError:
+                m2m_changes = None
+
+            if m2m_changes is not None:
+                pk = instance.pk
+                content_type = f"{instance._meta.app_label}.{instance._meta.model_name}"
+                key = (pk, content_type)
+
+                if key not in m2m_changes:
+                    try:
+                        object_repr = smart_str(instance)
+                    except Exception:
+                        object_repr = ""
+
+                    get_additional_data = getattr(instance, "get_additional_data", None)
+                    additional_data = None
+                    if callable(get_additional_data):
+                        additional_data = get_additional_data()
+
+                    m2m_changes[key] = {
+                        "object_repr": object_repr,
+                        "additional_data": additional_data,
+                        "fields": {},
+                    }
+
+                if field_name not in m2m_changes[key]["fields"]:
+                    m2m_changes[key]["fields"][field_name] = {
+                        "added": [],
+                        "removed": [],
+                    }
+
+                if action in ["post_add"]:
+                    m2m_changes[key]["fields"][field_name]["added"].extend(objects)
+                elif action in ["post_remove", "post_clear"]:
+                    m2m_changes[key]["fields"][field_name]["removed"].extend(objects)
+                return
 
         if action in ["post_add"]:
             LogEntry.objects.log_m2m_changes(
